@@ -15,6 +15,7 @@ mod tests {
       ),
       model: String::from("chatterbox-multilingual/en"),
       voice: String::from("alloy"),
+      response_format: None,
       stream_format: None,
     })
     .await

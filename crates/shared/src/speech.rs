@@ -83,6 +83,58 @@ pub fn wav_header(audio_spec: AudioSpec) -> Vec<u8> {
   header
 }
 
+/// Converts interleaved `f32` samples to mono 16-bit signed little-endian PCM.
+///
+/// Each frame is averaged into one sample, and samples outside `[-1.0, 1.0]` are clipped.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+pub fn pcm_s16le_mono_bytes(samples: &[f32], channels: u16) -> Vec<u8> {
+  samples
+    .chunks(usize::from(channels.max(1)))
+    .flat_map(|frame| {
+      let sample = frame.iter().sum::<f32>() / frame.len() as f32;
+      ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16).to_le_bytes()
+    })
+    .collect()
+}
+
+/// The audio format of the response.
+///
+/// `ortts` does not encode compressed audio yet, so `mp3`, `opus`, `aac`, and `flac` return WAV.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ResponseFormat {
+  Mp3,
+  Opus,
+  Aac,
+  Flac,
+  /// 32-bit float WAV with the channels of the model.
+  #[default]
+  Wav,
+  /// Raw mono 16-bit signed little-endian samples at 24 kHz, without a header.
+  Pcm,
+}
+
+impl ResponseFormat {
+  /// Returns the bytes that start the audio, or no bytes if the format has no header.
+  #[must_use]
+  pub fn header(self, audio_spec: AudioSpec) -> Vec<u8> {
+    match self {
+      Self::Pcm => Vec::new(),
+      Self::Mp3 | Self::Opus | Self::Aac | Self::Flac | Self::Wav => wav_header(audio_spec),
+    }
+  }
+
+  /// Encodes a chunk of interleaved samples.
+  #[must_use]
+  pub fn encode(self, audio_spec: AudioSpec, samples: &[f32]) -> Vec<u8> {
+    match self {
+      Self::Pcm => pcm_s16le_mono_bytes(samples, audio_spec.channels),
+      Self::Mp3 | Self::Opus | Self::Aac | Self::Flac | Self::Wav => pcm_bytes(samples),
+    }
+  }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamFormat {
@@ -147,7 +199,9 @@ pub struct SpeechOptions {
   pub model: String,
   /// The voice to use, or a reference-audio path for voice-cloning models.
   pub voice: String, // TODO: instructions
-  // TODO: response_format
+  /// The audio format of the response. Defaults to `wav` when omitted.
+  #[schema(default = "wav")]
+  pub response_format: Option<ResponseFormat>,
   // TODO: speed
   /// The format to stream the audio in. Defaults to `audio` when omitted.
   #[schema(default = "audio")]
@@ -190,7 +244,51 @@ pub struct SpeechAudio(Vec<u8>);
 mod tests {
   use serde_json::json;
 
-  use super::{SpeechAudioDeltaEvent, SpeechAudioDoneEvent, SpeechOptions, StreamFormat};
+  use super::{
+    ResponseFormat, SpeechAudioDeltaEvent, SpeechAudioDoneEvent, SpeechOptions, StreamFormat,
+    pcm_s16le_mono_bytes,
+  };
+
+  #[test]
+  fn response_format_accepts_openai_values() {
+    let options = |response_format| {
+      serde_json::from_value::<SpeechOptions>(json!({
+        "input": "hello",
+        "model": "kokoro",
+        "voice": "af_heart",
+        "response_format": response_format
+      }))
+    };
+
+    assert_eq!(options(json!(null)).unwrap().response_format, None);
+    assert_eq!(
+      options(json!("pcm")).unwrap().response_format,
+      Some(ResponseFormat::Pcm)
+    );
+    assert_eq!(
+      options(json!("wav")).unwrap().response_format,
+      Some(ResponseFormat::Wav)
+    );
+    assert_eq!(
+      options(json!("mp3")).unwrap().response_format,
+      Some(ResponseFormat::Mp3)
+    );
+    assert!(options(json!("ogg")).is_err());
+  }
+
+  #[test]
+  fn pcm_s16le_mono_bytes_averages_frames_and_clips() {
+    assert_eq!(
+      pcm_s16le_mono_bytes(&[0.5, 0.5, -1.0, -1.0, 2.0, 2.0, 0.25, -0.25], 2),
+      [
+        0x00, 0x40, // 0.5
+        0x01, 0x80, // -1.0
+        0xff, 0x7f, // 2.0, clipped to 1.0
+        0x00, 0x00, // 0.0
+      ]
+    );
+    assert_eq!(pcm_s16le_mono_bytes(&[-2.0], 1), [0x01, 0x80]);
+  }
 
   #[test]
   fn stream_format_accepts_audio_and_sse() {

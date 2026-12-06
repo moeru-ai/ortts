@@ -19,6 +19,7 @@ mod tests {
       ),
       model: String::from("kokoro"),
       voice: String::from("af_heart"),
+      response_format: None,
       stream_format: None,
     })
     .await
@@ -43,6 +44,7 @@ mod tests {
       input,
       model: String::from("kokoro"),
       voice: String::from("af_heart"),
+      response_format: None,
       stream_format: Some(ortts_shared::StreamFormat::Sse),
     })
     .await
