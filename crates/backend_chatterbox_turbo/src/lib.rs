@@ -13,6 +13,7 @@ mod tests {
       input: String::from("Oh, that's hilarious! [chuckle] Um anyway, how are you doing today?"),
       model: String::from("chatterbox-turbo"),
       voice: String::from("alloy"),
+      response_format: None,
       stream_format: None,
     })
     .await

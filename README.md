@@ -68,6 +68,10 @@ curl -X POST \
   "http://127.0.0.1:12775/v1/audio/speech"
 ```
 
+The response is a WAV file by default. Set `"response_format": "pcm"` to get raw mono 16-bit signed
+little-endian samples at 24 kHz with no header, as the OpenAI API does. `ortts` does not encode
+`mp3`, `opus`, `aac`, or `flac` yet, so these formats return WAV.
+
 ## License
 
 [MIT](LICENSE.md)

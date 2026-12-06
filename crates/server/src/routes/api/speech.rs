@@ -11,8 +11,8 @@ use axum::{
 };
 use futures::{StreamExt, stream};
 use ortts_shared::{
-  AppError, SpeechAudio, SpeechAudioDeltaEvent, SpeechAudioDoneEvent, SpeechAudioStream,
-  SpeechAudioStreamEvent, SpeechOptions, StreamFormat, pcm_bytes, wav_header,
+  AppError, ResponseFormat, SpeechAudio, SpeechAudioDeltaEvent, SpeechAudioDoneEvent,
+  SpeechAudioStream, SpeechAudioStreamEvent, SpeechOptions, StreamFormat,
 };
 use serde_json::json;
 use tracing::error;
@@ -37,17 +37,17 @@ async fn inference(options: SpeechOptions) -> Result<SpeechAudioStream, AppError
   }
 }
 
-fn sse_response(speech_stream: SpeechAudioStream) -> Response {
-  let events = stream::try_unfold(Some((speech_stream, false)), |state| async move {
+fn sse_response(speech_stream: SpeechAudioStream, response_format: ResponseFormat) -> Response {
+  let events = stream::try_unfold(Some((speech_stream, false)), move |state| async move {
     let Some((mut speech_stream, mut header_sent)) = state else {
       return Ok(None);
     };
 
     match speech_stream.next().await {
       Some(Ok(samples)) => {
-        let mut bytes = pcm_bytes(&samples);
+        let mut bytes = response_format.encode(speech_stream.spec(), &samples);
         if !header_sent {
-          let mut header = wav_header(speech_stream.spec());
+          let mut header = response_format.header(speech_stream.spec());
           header.append(&mut bytes);
           bytes = header;
           header_sent = true;
@@ -78,19 +78,19 @@ fn sse_response(speech_stream: SpeechAudioStream) -> Response {
     .into_response()
 }
 
-fn audio_response(speech_stream: SpeechAudioStream) -> Response {
-  // Preserve the WAV metadata in the stream, but use a generic binary MIME
-  // type because the final RIFF length is unknown while the body is generated.
-  let header = wav_header(speech_stream.spec());
-  let audio_stream = stream::once(async move { Ok::<_, std::io::Error>(header) }).chain(
-    speech_stream.map(|chunk| match chunk {
-      Ok(samples) => Ok(pcm_bytes(&samples)),
-      Err(error) => {
-        error!(message = %error.message, "speech inference stream failed");
-        Err(std::io::Error::other(error.message))
-      }
-    }),
-  );
+fn audio_response(speech_stream: SpeechAudioStream, response_format: ResponseFormat) -> Response {
+  // Use a generic binary MIME type: the final RIFF length of WAV is unknown while
+  // the body is generated, and clients that ask for `mp3` still get WAV bytes.
+  let spec = speech_stream.spec();
+  let header = response_format.header(spec);
+  let header = (!header.is_empty()).then_some(Ok::<_, std::io::Error>(header));
+  let audio_stream = stream::iter(header).chain(speech_stream.map(move |chunk| match chunk {
+    Ok(samples) => Ok(response_format.encode(spec, &samples)),
+    Err(error) => {
+      error!(message = %error.message, "speech inference stream failed");
+      Err(std::io::Error::other(error.message))
+    }
+  }));
 
   (
     StatusCode::OK,
@@ -144,11 +144,12 @@ pub async fn speech(
   })?;
   options.validate()?;
   let stream_format = options.stream_format;
+  let response_format = options.response_format.unwrap_or_default();
   let audio_stream = inference(options).await?;
 
   match stream_format {
-    None | Some(StreamFormat::Audio) => Ok(audio_response(audio_stream)),
-    Some(StreamFormat::Sse) => Ok(sse_response(audio_stream)),
+    None | Some(StreamFormat::Audio) => Ok(audio_response(audio_stream, response_format)),
+    Some(StreamFormat::Sse) => Ok(sse_response(audio_stream, response_format)),
   }
 }
 
@@ -157,7 +158,7 @@ mod tests {
   use super::{audio_response, sse_response};
   use axum::{body::to_bytes, http::StatusCode};
   use futures::stream;
-  use ortts_shared::{AudioSpec, SpeechAudioDoneEvent, SpeechAudioStream};
+  use ortts_shared::{AudioSpec, ResponseFormat, SpeechAudioDoneEvent, SpeechAudioStream};
   use serde_json::{Value, json};
 
   #[tokio::test]
@@ -166,7 +167,7 @@ mod tests {
       AudioSpec::new(1, 24_000),
       stream::iter([Ok(vec![0.0_f32, 0.25]), Ok(vec![-0.5_f32])]),
     );
-    let response = audio_response(speech_stream);
+    let response = audio_response(speech_stream, ResponseFormat::Wav);
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -190,12 +191,55 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn audio_response_streams_mono_pcm_without_header() {
+    let speech_stream = SpeechAudioStream::new(
+      AudioSpec::new(2, 24_000),
+      stream::iter([
+        Ok(vec![0.5_f32, 0.5]),
+        Ok(vec![-1.0_f32, -1.0, 0.25, -0.25]),
+      ]),
+    );
+    let response = audio_response(speech_stream, ResponseFormat::Pcm);
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+      body.as_ref(),
+      &[
+        0x00, 0x40, // 0.5
+        0x01, 0x80, // -1.0
+        0x00, 0x00, // 0.0
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn sse_response_emits_pcm_chunks_without_header() {
+    let speech_stream =
+      SpeechAudioStream::new(AudioSpec::new(1, 24_000), stream::iter([Ok(vec![0.5_f32])]));
+    let response = sse_response(speech_stream, ResponseFormat::Pcm);
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let events: Vec<Value> = String::from_utf8(body.into_iter().collect())
+      .unwrap()
+      .lines()
+      .filter_map(|line| line.strip_prefix("data: "))
+      .map(|line| serde_json::from_str(line).unwrap())
+      .collect();
+
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "speech.audio.delta");
+    assert_eq!(events[0]["audio"], "AEA=");
+    assert_eq!(events[1]["type"], "speech.audio.done");
+  }
+
+  #[tokio::test]
   async fn sse_response_emits_audio_chunks_followed_by_done() {
     let speech_stream = SpeechAudioStream::new(
       AudioSpec::new(1, 24_000),
       stream::iter([Ok(vec![0.0_f32, 0.25]), Ok(vec![-0.5_f32])]),
     );
-    let response = sse_response(speech_stream);
+    let response = sse_response(speech_stream, ResponseFormat::Wav);
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
